@@ -1,0 +1,56 @@
+# Daily health check for https://connect-iq.site
+# Runs on GitHub's servers (not the EC2 box), so it still reports when the server itself is down.
+# A failed run makes GitHub email you automatically.
+
+name: Daily health check
+
+on:
+  schedule:
+    - cron: "0 13 * * *"   # 13:00 UTC = 8 AM EST / 9 AM EDT
+  workflow_dispatch:         # lets you run it by hand from the Actions tab
+
+env:
+  SITE: connect-iq.site
+  CERT_MIN_DAYS: 14
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Home page responds
+        run: |
+          code=$(curl -sS -o /dev/null -w "%{http_code}" --retry 3 --retry-delay 20 --max-time 30 "https://$SITE/")
+          echo "Home page HTTP $code"
+          [ "$code" = "200" ] || { echo "::error::Home page returned HTTP $code"; exit 1; }
+
+      - name: Streamlit app is running
+        run: |
+          body=$(curl -sS --retry 3 --retry-delay 20 --max-time 30 "https://$SITE/_stcore/health")
+          echo "Health endpoint says: $body"
+          [ "$body" = "ok" ] || { echo "::error::Streamlit health check failed: $body"; exit 1; }
+
+      - name: SSL certificate not expiring soon
+        run: |
+          end=$(echo | openssl s_client -connect "$SITE:443" -servername "$SITE" 2>/dev/null \
+                | openssl x509 -noout -enddate | cut -d= -f2)
+          days=$(( ( $(date -d "$end" +%s) - $(date +%s) ) / 86400 ))
+          echo "Certificate expires $end ($days days left)"
+          [ "$days" -ge "$CERT_MIN_DAYS" ] || { echo "::error::SSL certificate expires in $days days"; exit 1; }
+
+      # Calls keep_alive_ping() (see supabase_schema.sql, section 6): a real UPDATE, which counts as
+      # database activity. /auth/v1/health returned 200 but did not stop the free-tier pause warnings.
+      - name: Supabase database responds (also keeps the free tier awake)
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_ANON_KEY" ]; then
+            echo "::warning::SUPABASE_URL / SUPABASE_ANON_KEY secrets not set; skipping database check"
+            exit 0
+          fi
+          code=$(curl -sS -o /dev/null -w "%{http_code}" --retry 3 --retry-delay 20 --max-time 30 \
+                 -X POST -H "apikey: $SUPABASE_ANON_KEY" -H "Content-Type: application/json" -d '{}' \
+                 "$SUPABASE_URL/rest/v1/rpc/keep_alive_ping")
+          echo "Supabase HTTP $code"
+          [ "$code" = "200" ] || { echo "::error::Supabase returned HTTP $code"; exit 1; }
