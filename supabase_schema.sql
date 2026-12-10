@@ -76,3 +76,30 @@ begin
     limit match_count;
 end;
 $$;
+
+-- 6. Keep-alive heartbeat (free tier pauses after ~7 days without database activity)
+--    The daily cron on EC2 calls POST /rest/v1/rpc/keep_alive_ping with the public key.
+--    That runs a real UPDATE, which counts as database activity; /auth/v1/health does not.
+--    RLS is on with no policies, so the public key can't read or write the table directly:
+--    it can only bump the one timestamp through this function.
+create table if not exists public.keep_alive (
+    id         int         primary key default 1 check (id = 1),
+    last_ping  timestamptz not null default now()
+);
+
+alter table public.keep_alive enable row level security;
+
+insert into public.keep_alive (id) values (1) on conflict (id) do nothing;
+
+create or replace function public.keep_alive_ping()
+returns timestamptz
+language sql
+security definer
+set search_path = public
+as $$
+    update public.keep_alive set last_ping = now() where id = 1
+    returning last_ping;
+$$;
+
+revoke all on function public.keep_alive_ping() from public;
+grant execute on function public.keep_alive_ping() to anon, authenticated;
